@@ -12,6 +12,7 @@ const { makeFontStore } = await import(`./lib/fonts.mjs${v}`);
 const { HF_OPEN, makeHf } = await import(`./lib/hf.mjs${v}`);
 const { burnCaptions, encode, makeFetcher, probe, proxy, sheet, wordsFrom } = await import(`./lib/media.mjs${v}`);
 const { buildCaptions, buildReel, buildTitle, fontsOf, projectReadme, projectSlug } = await import(`./lib/templates.mjs${v}`);
+const { MAX_HOURS, defaultQuestions, judge, summarize, windowsOf } = await import(`./lib/moments.mjs${v}`);
 
 /**
  * Video editing for agents. HyperFrames is the editor: a video is an HTML/CSS
@@ -197,15 +198,18 @@ export default async function activate(ctx) {
     }
   };
 
-  // a render that was under way when the server stopped is gone with it: say so, once
+  // a render or an index that was under way when the server stopped is gone with it: say so, once
   for (const j of ctx.jobs?.pending?.() ?? []) {
-    ctx.jobs.settle(j.id, { status: "failed", error: "the server restarted during the render" });
+    const index = j.externalId.startsWith("vi-");
+    ctx.jobs.settle(j.id, { status: "failed", error: `the server restarted during the ${index ? "index" : "render"}` });
     ctx.wakeAgent?.({
       workspace: j.workspace,
       agent: j.agent,
-      key: `video-render:${j.externalId}`,
+      key: `${index ? "video-index" : "video-render"}:${j.externalId}`,
       ...(j.sessionKey ? { sessionKey: j.sessionKey } : {}),
-      prompt: `Your video render ${j.externalId} (${j.label || j.model}) was cut off by a server restart. Run video_render again with the same settings.`,
+      prompt: index
+        ? `Your footage index ${j.externalId} (${j.label || j.model}) was cut off by a server restart. Run video_index again with the same files.`
+        : `Your video render ${j.externalId} (${j.label || j.model}) was cut off by a server restart. Run video_render again with the same settings.`,
     });
   }
 
@@ -308,6 +312,120 @@ export default async function activate(ctx) {
       return json({ job_id: id, status: active > Number(cfg.parallel_renders || 1) || waiting.length ? "queued" : "rendering", hint: "still rendering — end your turn if nothing else is pending: you will be WOKEN when the file lands (or check with video_render job_id)" });
     },
   });
+
+  // ---------------------------------------------------------------- footage index
+
+  // one index at a time: its ffmpeg pass is long, and renders keep their cores
+  let indexing = Promise.resolve();
+  // a core with the decisions layer (ctx.decide) only — an older one goes without the tool
+  if (typeof ctx.decide === "function")
+    ctx.registerTool({
+      name: "video_index",
+      description:
+        "Index raw footage for an edit instead of watching hours of it: each video is cut into windows (6 s by default) and every window judged by the instance's decision model — framing (wide, medium, close-up, screen), speech, laughter, motion, picture quality, whether an editor would use it, and what you name in `about` — into a JSON index in the task's artifacts: pick the moments from it (jq, or read it). About $0.05 an hour of footage, up to " +
+        MAX_HOURS +
+        " hours a call. `questions` replaces the default set (noul — a yes/no probability, choice — one of your criteria, score — a scale; each is asked of every window). Long footage runs in the background and you are WOKEN when the index lands; with job_id — its state. It judges what is plain to see: check the moments you pick with video_understand or by eye before they go into the cut.",
+      schema: {
+        files: z.array(z.string()).max(200).optional().describe("videos — paths in your workspace or artifacts/…"),
+        job_id: z.string().optional().describe("an earlier index's id: its state or result"),
+        about: z.string().max(300).optional().describe("what the video is for — a product, a person, a topic: each window is asked whether it shows or talks about it"),
+        window_s: z.number().int().min(3).max(15).optional().describe("window length in seconds (default 6)"),
+        questions: z
+          .record(
+            z.string(),
+            z.object({
+              type: z.enum(["noul", "choice", "score"]),
+              instructions: z.string(),
+              criteria: z.union([z.record(z.string(), z.string()), z.array(z.string())]).optional(),
+            }),
+          )
+          .optional()
+          .describe("your own questions instead of the default set: name → {type, instructions, criteria}"),
+        name: z.string().max(60).optional().describe("index file name without extension"),
+        wait_s: z.number().int().min(0).max(600).optional().describe("how long to wait for the index (default 60)"),
+      },
+      handler: async (args, call) => {
+        if (args.job_id) {
+          const j = jobs.get(String(args.job_id));
+          if (j?.result) return json(j.result);
+          if (j?.error) return json({ job_id: j.id, status: "failed", error: j.error });
+          if (j) return json({ job_id: j.id, status: "indexing", seconds: Math.round((Date.now() - j.startedAt) / 1000) });
+          const stored = ctx.jobs?.find?.(String(args.job_id));
+          if (stored) return json({ job_id: args.job_id, status: stored.status, ...(stored.result ? { result: stored.result } : {}), ...(stored.error ? { error: stored.error } : {}) });
+          return text(`error: no index ${args.job_id} here`);
+        }
+        const given = args.files ?? [];
+        if (!given.length) return text("error: pass files (videos) — or job_id for an earlier index");
+        const files = given.map((f) => jail.resolve(call.workspace, f));
+        const infos = await Promise.all(files.map((f) => probe(f)));
+        const silent = infos.findIndex((i) => !i.video);
+        if (silent >= 0) return text(`error: ${given[silent]}: no picture in it`);
+        const hours = infos.reduce((n, i) => n + i.duration, 0) / 3600;
+        if (hours > MAX_HOURS) return text(`error: ${hours.toFixed(1)} hours of footage — at most ${MAX_HOURS} in one call: index it in parts`);
+        const seconds = Number(args.window_s ?? 6);
+        const questions = args.questions ?? defaultQuestions(args.about);
+        const id = `vi-${crypto.randomBytes(5).toString("hex")}`;
+        const label = `${given.length} video(s), ${Math.round(hours * 60)} min`;
+        const tracked = ctx.jobs?.track?.({ workspace: call.workspace, agent: call.agent, taskId: call.taskId, sessionKey: call.sessionKey, runId: call.runId, externalId: id, model: "decisions", label }) ?? null;
+        const entry = { id, startedAt: Date.now(), detached: false };
+        jobs.set(id, entry);
+        const wake = (prompt) =>
+          entry.detached &&
+          ctx.wakeAgent?.({ workspace: call.workspace, agent: call.agent, key: `video-index:${id}`, ...(call.sessionKey ? { sessionKey: call.sessionKey } : {}), prompt });
+        const work = async () => {
+          const tmp = path.join(state, "index", id);
+          try {
+            const videos = [];
+            let windows = 0;
+            let unjudged = 0;
+            for (const [i, abs] of files.entries()) {
+              const cut = await windowsOf(abs, path.join(tmp, String(i)), seconds);
+              const judged = await judge(ctx, call, cut.windows, questions);
+              windows += cut.windows.length;
+              unjudged += judged.unjudged;
+              videos.push({ file: jail.show(call.workspace, abs), duration: Math.round(cut.duration * 100) / 100, windows: cut.windows.map((w, k) => ({ start: w.start, end: w.end, ...judged.rows[k] })) });
+              fs.rmSync(path.join(tmp, String(i)), { recursive: true, force: true });
+            }
+            const index = { made: new Date().toISOString(), window_s: seconds, ...(args.about ? { about: args.about } : {}), questions, videos, ...(unjudged ? { unjudged } : {}) };
+            const name = `${slug(args.name ?? `footage-index-${id.slice(3)}`)}.json`;
+            const out = path.join(tmp, name);
+            fs.writeFileSync(out, JSON.stringify(index, null, 1));
+            const artifact = jail.save(call, out, name, `Footage index · ${label}, ${windows} windows of ${seconds} s`, {
+              provider: "decisions",
+              params: { files: given, window_s: seconds, ...(args.about ? { about: args.about } : {}), ...(args.questions ? { questions: Object.keys(args.questions) } : {}) },
+            });
+            const result = {
+              job_id: id,
+              artifact,
+              videos: videos.length,
+              windows,
+              ...(unjudged ? { unjudged, unjudged_note: "windows the model did not judge (its filters, or no answer) — look at them yourself if they matter" } : {}),
+              ...(args.questions ? {} : { summary: summarize(videos) }),
+              index_s: Math.round((Date.now() - entry.startedAt) / 1000),
+            };
+            entry.result = result;
+            if (tracked) ctx.jobs.settle(tracked, { status: "succeeded", result });
+            wake(`Your footage index ${id} (${label}) is ready: ${artifact} — ${windows} windows${unjudged ? `, ${unjudged} not judged` : ""}. Pick the moments from it, check them by eye before the cut.`);
+            return result;
+          } catch (err) {
+            entry.error = err.message;
+            if (tracked) ctx.jobs.settle(tracked, { status: "failed", error: err.message.slice(0, 500) });
+            wake(`Your footage index ${id} (${label}) FAILED: ${err.message.slice(0, 400)}`);
+            throw err;
+          } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+          }
+        };
+        entry.promise = indexing = indexing.then(work, work);
+        entry.promise.catch(() => {});
+        const waitMs = Number(args.wait_s ?? 60) * 1000;
+        const done = await Promise.race([entry.promise.then((r) => ({ r })).catch((e) => ({ e })), new Promise((res) => setTimeout(() => res(null), waitMs))]);
+        if (done?.r) return json(done.r);
+        if (done?.e) return json({ job_id: id, status: "failed", error: done.e.message });
+        entry.detached = true;
+        return json({ job_id: id, status: "indexing", hint: "still indexing — end your turn if nothing else is pending: you will be WOKEN when the index lands (or check with video_index job_id)" });
+      },
+    });
 
   // ---------------------------------------------------------------- captions
 

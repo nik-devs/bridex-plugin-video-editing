@@ -25,6 +25,7 @@ cut-outs (fal): the HyperFrames commands that would run models on the server are
 | `video_encode` | delivery encodes: Instagram, Telegram (fits a size cap), preview, master |
 | `video_fetch` | a public video by its page link (Instagram, TikTok, YouTube…) into `artifacts/refs/` |
 | `video_setup` | the official HyperFrames and GSAP skills into the agent's own HOME |
+| `video_index` | raw footage indexed for an edit: windows of a few seconds, each judged by the instance's decision model — framing, speech, laughter, motion, picture quality, «would an editor use it», what `about` names, or your own questions — into a JSON index (about $0.05 an hour of footage, up to 10 hours a call, in the background). Needs a Bridex with the decisions layer (`ctx.decide`) and an OpenRouter key |
 
 ## Install
 
